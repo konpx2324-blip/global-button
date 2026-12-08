@@ -7,7 +7,7 @@ const scrypt = promisify(crypto.scrypt);
 
 const app = express();
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '1kb' }));
+app.use(express.json({ limit: '2kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
 const dbUrl = process.env.DATABASE_URL;
@@ -16,7 +16,6 @@ if (!dbUrl) {
   process.exit(1);
 }
 
-// Render's internal DB hostname has no dots (no SSL needed); external hosts do.
 const host = new URL(dbUrl).hostname;
 const local = host === 'localhost' || host === '127.0.0.1';
 const pool = new Pool({
@@ -28,10 +27,12 @@ let total = 0;
 let since = null;
 let board = [];
 let boardDirty = false;
+let messages = [];
+let chatDirty = false;
 const clients = new Set();
 
 function payload() {
-  return `data: ${JSON.stringify({ total, online: clients.size, since, board })}\n\n`;
+  return `data: ${JSON.stringify({ total, online: clients.size, since, board, messages })}\n\n`;
 }
 
 async function loadBoard() {
@@ -39,6 +40,19 @@ async function loadBoard() {
     'SELECT username, clicks, name_style FROM users WHERE clicks > 0 ORDER BY clicks DESC, id ASC LIMIT 10'
   );
   board = r.rows.map((x) => ({ username: x.username, clicks: Number(x.clicks), style: x.name_style || null }));
+}
+
+async function loadMessages() {
+  const r = await pool.query(
+    `SELECT m.id, m.username, m.text, u.name_style
+     FROM messages m
+     LEFT JOIN users u ON u.id = m.user_id
+     ORDER BY m.id DESC
+     LIMIT 40`
+  );
+  messages = r.rows
+    .reverse()
+    .map((x) => ({ id: Number(x.id), username: x.username, text: x.text, style: x.name_style || null }));
 }
 
 let broadcastTimer = null;
@@ -54,13 +68,20 @@ function scheduleBroadcast() {
         console.error(e);
       }
     }
+    if (chatDirty) {
+      chatDirty = false;
+      try {
+        await loadMessages();
+      } catch (e) {
+        console.error(e);
+      }
+    }
     const msg = payload();
     for (const res of clients) res.write(msg);
   }, 500);
 }
 
 // ---------- rate limits ----------
-// Clicks: ~15/second sustained per account, bursts up to 30.
 const buckets = new Map();
 function takeTokens(key, want) {
   const now = Date.now();
@@ -72,7 +93,7 @@ function takeTokens(key, want) {
   buckets.set(key, b);
   return take;
 }
-// Sign-ups / logins: fixed window counters.
+
 const windows = new Map();
 function hit(key, limit, windowMs) {
   const now = Date.now();
@@ -85,6 +106,7 @@ function hit(key, limit, windowMs) {
   w.count++;
   return true;
 }
+
 setInterval(() => {
   const now = Date.now();
   for (const [k, b] of buckets) if (b.t < now - 60000) buckets.delete(k);
@@ -106,7 +128,7 @@ async function checkPassword(pw, stored) {
 
 const SESSION_SECONDS = 30 * 24 * 3600;
 const sha = (t) => crypto.createHash('sha256').update(t).digest('hex');
-const sessionCache = new Map(); // token hash -> { user, until }
+const sessionCache = new Map();
 
 function getCookie(req, name) {
   const h = req.headers.cookie || '';
@@ -150,18 +172,14 @@ async function userFromReq(req) {
 
 const NAME_RE = /^[A-Za-z0-9_]{3,16}$/;
 
-// Shop catalog: item id -> price in $. Prices are decided here, never by the browser.
 const SHOP = {
-  // songs
   neon: 5000,
   rush: 5000,
-  // button skins (equip one at a time)
   skin_ocean: 1500,
   skin_forest: 1500,
   skin_violet: 2500,
   skin_gold: 4000,
   skin_rainbow: 8000,
-  // leaderboard name styles (equip one at a time)
   name_blue: 1000,
   name_green: 1000,
   name_pink: 2000,
@@ -170,6 +188,7 @@ const SHOP = {
 };
 const SKINS = ['skin_ocean', 'skin_forest', 'skin_violet', 'skin_gold', 'skin_rainbow'];
 const NAME_STYLES = ['name_blue', 'name_green', 'name_pink', 'name_gold', 'name_rainbow'];
+
 function cred(req) {
   const b = req.body || {};
   return {
@@ -197,9 +216,43 @@ app.get('/api/stream', (req, res) => {
     scheduleBroadcast();
   });
 });
+
 setInterval(() => {
   for (const res of clients) res.write(': ping\n\n');
 }, 25000);
+
+app.post('/api/chat', async (req, res) => {
+  let user;
+  try {
+    user = await userFromReq(req);
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: 'db' });
+  }
+  if (!user) return res.status(401).json({ error: 'Log in to chat.' });
+  if (!hit('chat:' + user.id, 12, 15000)) {
+    return res.status(429).json({ error: 'Slow down a bit before sending more messages.' });
+  }
+
+  const raw = req.body && typeof req.body.text === 'string' ? req.body.text : '';
+  const text = raw.replace(/\s+/g, ' ').trim();
+  if (!text) return res.status(400).json({ error: 'Message cannot be empty.' });
+  if (text.length > 200) return res.status(400).json({ error: 'Message must be 200 characters or less.' });
+
+  try {
+    await pool.query(
+      'INSERT INTO messages (user_id, username, text) VALUES ($1, $2, $3)',
+      [user.id, user.username, text]
+    );
+    await loadMessages();
+    chatDirty = true;
+    scheduleBroadcast();
+    res.json({ ok: true, messages });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: 'Could not save message.' });
+  }
+});
 
 app.post('/api/signup', async (req, res) => {
   const { username, password } = cred(req);
@@ -241,7 +294,7 @@ app.post('/api/login', async (req, res) => {
     const u = r.rows[0];
     let ok = false;
     if (u) ok = await checkPassword(password, u.pass_hash);
-    else await scrypt(password, 'dummy-salt-16byt', 64); // keep timing similar
+    else await scrypt(password, 'dummy-salt-16byt', 64);
     if (!ok) return res.status(401).json({ error: 'Wrong name or password.' });
     setSessionCookie(req, res, await createSession(u.id));
     res.json({ username: u.username, clicks: Number(u.clicks), money: Number(u.money) });
@@ -304,7 +357,6 @@ app.post('/api/buy', async (req, res) => {
     return res.status(400).json({ error: 'Unknown item.' });
   }
   try {
-    // One atomic statement: take the money and record the purchase, or do neither.
     const r = await pool.query(
       `WITH spend AS (
          UPDATE users SET money = money - $1::bigint
@@ -318,7 +370,6 @@ app.post('/api/buy', async (req, res) => {
     );
     if (r.rowCount === 1) return res.json({ ok: true, item, money: Number(r.rows[0].money) });
 
-    // Nothing happened: work out why.
     const own = await pool.query('SELECT 1 FROM purchases WHERE user_id = $1 AND item_id = $2', [user.id, item]);
     const m = await pool.query('SELECT money FROM users WHERE id = $1', [user.id]);
     const owned = own.rowCount > 0;
@@ -347,7 +398,7 @@ app.post('/api/equip', async (req, res) => {
   }
 
   const slot = req.body && req.body.slot;
-  const item = req.body && req.body.item; // null = back to the default look
+  const item = req.body && req.body.item;
   if (slot !== 'skin' && slot !== 'name') return res.status(400).json({ error: 'Unknown slot.' });
   if (item !== null && typeof item !== 'string') return res.status(400).json({ error: 'Unknown item.' });
   if (item !== null && !(slot === 'skin' ? SKINS : NAME_STYLES).includes(item)) {
@@ -364,6 +415,7 @@ app.post('/api/equip', async (req, res) => {
         : await pool.query('UPDATE users SET name_style = $1 WHERE id = $2 RETURNING skin, name_style', [item, user.id]);
     if (slot === 'name') {
       boardDirty = true;
+      chatDirty = true;
       scheduleBroadcast();
     }
     res.json({ ok: true, skin: r.rows[0].skin || null, nameStyle: r.rows[0].name_style || null });
@@ -389,7 +441,6 @@ app.post('/api/click', async (req, res) => {
   const take = takeTokens('u:' + user.id, n);
   if (take === 0) return res.json({ total, accepted: 0 });
   try {
-    // One atomic statement: bumps the player's score and the global total together.
     const r = await pool.query(
       `WITH u AS (UPDATE users SET clicks = clicks + $1, money = money + $1 WHERE id = $2 RETURNING clicks, money),
             c AS (UPDATE counter SET n = n + $1 WHERE id = 1 RETURNING n)
@@ -431,18 +482,28 @@ async function init() {
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (user_id, item_id)
   )`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS messages (
+    id SERIAL PRIMARY KEY,
+    user_id INT REFERENCES users(id) ON DELETE SET NULL,
+    username TEXT NOT NULL,
+    text TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  )`);
+  await pool.query('CREATE INDEX IF NOT EXISTS messages_id_idx ON messages (id DESC)');
   await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS skin TEXT');
   await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS name_style TEXT');
-  // Databases created before the economy existed: add the column once and give everyone $1 per past click.
+
   const hasMoney = await pool.query("SELECT 1 FROM information_schema.columns WHERE table_name = 'users' AND column_name = 'money'");
   if (hasMoney.rowCount === 0) {
     await pool.query('ALTER TABLE users ADD COLUMN money BIGINT NOT NULL DEFAULT 0');
     await pool.query('UPDATE users SET money = clicks');
   }
+
   const r = await pool.query('SELECT n, started_at FROM counter WHERE id = 1');
   total = Number(r.rows[0].n);
   since = r.rows[0].started_at.toISOString();
   await loadBoard();
+  await loadMessages();
 }
 
 setInterval(() => {
