@@ -184,9 +184,6 @@ setInterval(() => {
 }, 25000);
 
 app.post('/api/signup', async (req, res) => {
-  if (!hit('signup:' + req.ip, 10, 3600000)) {
-    return res.status(429).json({ error: 'Too many sign-ups from this connection. Try again later.' });
-  }
   const { username, password } = cred(req);
   if (!NAME_RE.test(username)) {
     return res.status(400).json({ error: 'Name must be 3–16 letters, numbers or underscores.' });
