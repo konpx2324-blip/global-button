@@ -36,9 +36,9 @@ function payload() {
 
 async function loadBoard() {
   const r = await pool.query(
-    'SELECT username, clicks FROM users WHERE clicks > 0 ORDER BY clicks DESC, id ASC LIMIT 10'
+    'SELECT username, clicks, name_style FROM users WHERE clicks > 0 ORDER BY clicks DESC, id ASC LIMIT 10'
   );
-  board = r.rows.map((x) => ({ username: x.username, clicks: Number(x.clicks) }));
+  board = r.rows.map((x) => ({ username: x.username, clicks: Number(x.clicks), style: x.name_style || null }));
 }
 
 let broadcastTimer = null;
@@ -151,7 +151,25 @@ async function userFromReq(req) {
 const NAME_RE = /^[A-Za-z0-9_]{3,16}$/;
 
 // Shop catalog: item id -> price in $. Prices are decided here, never by the browser.
-const SHOP = { neon: 5000, rush: 5000 };
+const SHOP = {
+  // songs
+  neon: 5000,
+  rush: 5000,
+  // button skins (equip one at a time)
+  skin_ocean: 1500,
+  skin_forest: 1500,
+  skin_violet: 2500,
+  skin_gold: 4000,
+  skin_rainbow: 8000,
+  // leaderboard name styles (equip one at a time)
+  name_blue: 1000,
+  name_green: 1000,
+  name_pink: 2000,
+  name_gold: 4000,
+  name_rainbow: 8000,
+};
+const SKINS = ['skin_ocean', 'skin_forest', 'skin_violet', 'skin_gold', 'skin_rainbow'];
+const NAME_STYLES = ['name_blue', 'name_green', 'name_pink', 'name_gold', 'name_rainbow'];
 function cred(req) {
   const b = req.body || {};
   return {
@@ -252,7 +270,7 @@ app.get('/api/me', async (req, res) => {
   try {
     const u = await userFromReq(req);
     if (!u) return res.json({ user: null, shop: SHOP });
-    const r = await pool.query('SELECT clicks, money FROM users WHERE id = $1', [u.id]);
+    const r = await pool.query('SELECT clicks, money, skin, name_style FROM users WHERE id = $1', [u.id]);
     const o = await pool.query('SELECT item_id FROM purchases WHERE user_id = $1', [u.id]);
     res.json({
       shop: SHOP,
@@ -261,6 +279,8 @@ app.get('/api/me', async (req, res) => {
         clicks: Number(r.rows[0].clicks),
         money: Number(r.rows[0].money),
         owned: o.rows.map((x) => x.item_id),
+        skin: r.rows[0].skin || null,
+        nameStyle: r.rows[0].name_style || null,
       },
     });
   } catch (e) {
@@ -308,6 +328,46 @@ app.post('/api/buy', async (req, res) => {
     });
   } catch (e) {
     if (e.code === '23505') return res.status(409).json({ error: 'You already own that.' });
+    console.error(e);
+    res.status(500).json({ error: 'Something went wrong.' });
+  }
+});
+
+app.post('/api/equip', async (req, res) => {
+  let user;
+  try {
+    user = await userFromReq(req);
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: 'db' });
+  }
+  if (!user) return res.status(401).json({ error: 'login' });
+  if (!hit('equip:' + user.id, 60, 60000)) {
+    return res.status(429).json({ error: 'Slow down a little.' });
+  }
+
+  const slot = req.body && req.body.slot;
+  const item = req.body && req.body.item; // null = back to the default look
+  if (slot !== 'skin' && slot !== 'name') return res.status(400).json({ error: 'Unknown slot.' });
+  if (item !== null && typeof item !== 'string') return res.status(400).json({ error: 'Unknown item.' });
+  if (item !== null && !(slot === 'skin' ? SKINS : NAME_STYLES).includes(item)) {
+    return res.status(400).json({ error: 'Unknown item.' });
+  }
+  try {
+    if (item !== null) {
+      const own = await pool.query('SELECT 1 FROM purchases WHERE user_id = $1 AND item_id = $2', [user.id, item]);
+      if (own.rowCount === 0) return res.status(403).json({ error: 'You don’t own that yet.' });
+    }
+    const r =
+      slot === 'skin'
+        ? await pool.query('UPDATE users SET skin = $1 WHERE id = $2 RETURNING skin, name_style', [item, user.id])
+        : await pool.query('UPDATE users SET name_style = $1 WHERE id = $2 RETURNING skin, name_style', [item, user.id]);
+    if (slot === 'name') {
+      boardDirty = true;
+      scheduleBroadcast();
+    }
+    res.json({ ok: true, skin: r.rows[0].skin || null, nameStyle: r.rows[0].name_style || null });
+  } catch (e) {
     console.error(e);
     res.status(500).json({ error: 'Something went wrong.' });
   }
@@ -371,6 +431,8 @@ async function init() {
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (user_id, item_id)
   )`);
+  await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS skin TEXT');
+  await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS name_style TEXT');
   // Databases created before the economy existed: add the column once and give everyone $1 per past click.
   const hasMoney = await pool.query("SELECT 1 FROM information_schema.columns WHERE table_name = 'users' AND column_name = 'money'");
   if (hasMoney.rowCount === 0) {
